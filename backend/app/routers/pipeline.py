@@ -1,284 +1,309 @@
-"""跨模块数据流分析管道：水质监测→营养盐→赤潮预警→生物多样性→评价报告。
+"""跨模块数据流分析：站点归属、分析回执、赤潮详情与现场复查。
 
-提供跨模块数据关联分析，支持从监测站点逐级追溯至最终评估报告。
+所有按站点追溯的环节都走 ``station_analysis`` 的已核实站点范围：
+列表、低氧样本、健康度面板共享同一份站号归属，不再按站名前缀模糊匹配。
+赤潮与区域级证据单独按事件覆盖范围/所属海域关联，不会混入个体观测。
 """
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 
-from app.services import service_for, SERVICES
+from app.services import recheck_service
+from app.services.recheck_service import RecheckConflict
+from app.services.station_analysis import (
+    RECEIPT_DATA_FIELDS,
+    build_receipt,
+    get_receipt,
+    station_health,
+    station_records,
+)
+from app.services.station_registry import resolve_station, split_names, station_by_code
 
 router = APIRouter(prefix="/api/pipeline", tags=["跨模块数据流"])
 
 
-def _safe_float(val: Any) -> float:
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return 0.0
-
-
-def _all_rows(module_key: str) -> list[dict[str, Any]]:
-    svc = service_for(module_key)
-    if svc is None:
-        return []
-    rows, _ = svc.list_entries(size=10000)
-    return rows
+def _analysis_payload(receipt: dict[str, Any]) -> dict[str, Any]:
+    chain = receipt.get("chain") or []
+    return {
+        "station": receipt.get("query"),
+        "receipt_id": receipt.get("receipt_id"),
+        "receipt": receipt,
+        "station_resolution": receipt.get("station_resolution"),
+        "attribution": receipt.get("attribution"),
+        "observations": receipt.get("observations"),
+        "observations_by_module": receipt.get("observations_by_module"),
+        "pending_review": receipt.get("pending_review"),
+        "unregistered_station_values": receipt.get("unregistered_station_values"),
+        "low_oxygen": receipt.get("low_oxygen"),
+        "red_tide_evidence": receipt.get("red_tide_evidence"),
+        "chain": chain,
+        "alerts": receipt.get("alerts") or [],
+        "alert_count": receipt.get("alert_count") or 0,
+        "summary_severity": receipt.get("summary_severity") or "正常",
+        "total_modules_analyzed": len({node["module"] for node in chain}),
+        "warnings": receipt.get("warnings") or [],
+        "sea_area": receipt.get("sea_area"),
+    }
 
 
 @router.get("/analysis-chain")
-def analysis_chain(station: str = Query(..., description="监测站点名称")) -> dict[str, Any]:
-    """从站点出发，按业务链追溯：水质→营养盐→赤潮→生物多样性→评价报告。"""
-    chain: list[dict[str, Any]] = []
-    alerts: list[str] = []
-    summary_severity = "正常"
+def analysis_chain(station: str = Query(..., description="监测站点站号或站名")) -> dict[str, Any]:
+    """从站点出发追溯：水质→营养盐→赤潮→生物多样性→评价报告。
 
-    water_rows = _all_rows("water_quality")
-    nutrient_rows = _all_rows("nutrient_monitor")
-    red_tide_rows = _all_rows("red_tide_alert")
-    bio_rows = _all_rows("biodiversity_index")
-    report_rows = _all_rows("assessment_report")
-    sediment_rows = _all_rows("sediment_analysis")
-    pollution_rows = _all_rows("pollution_source")
+    返回的 ``receipt_id`` 是本次分析的站点分析回执，后续赤潮详情用它回查
+    原事件与当时海域；``attribution`` 说明哪些观测属于本站号、哪些赤潮证据
+    来自全海域关联。
+    """
+    return _analysis_payload(build_receipt(station))
 
-    # 1. 水质监测 → 营养盐监测
-    station_water = [r for r in water_rows if station in str(r.get("监测站点", ""))]
-    station_nutrient = [r for r in nutrient_rows if station in str(r.get("监测站点", ""))]
-    station_sediment = [r for r in sediment_rows if station in str(r.get("采样站点", ""))]
-    station_pollution = [r for r in pollution_rows if station in str(r.get("排查区域", ""))]
 
-    # 2. 分析水质异常
-    for wr in station_water:
-        ph = _safe_float(wr.get("pH值"))
-        do_val = _safe_float(wr.get("溶解氧"))
-        turbidity = _safe_float(wr.get("浊度"))
-        issues = []
-        if ph < 6.5 or ph > 8.5:
-            issues.append(f"pH值{ph}超出正常范围[6.5,8.5]")
-            alerts.append(f"水质异常(pH={ph})")
-        if do_val < 4.0:
-            issues.append(f"溶解氧{do_val}mg/L低于4.0mg/L阈值")
-            alerts.append(f"低氧预警(DO={do_val})")
-        if turbidity > 25.0:
-            issues.append(f"浊度{turbidity}NTU超过25NTU阈值")
+@router.get("/station-analysis")
+def station_analysis(station: str = Query(..., description="监测站点站号或站名")) -> dict[str, Any]:
+    """生成站点分析回执（与 analysis-chain 同源，突出回执本身）。"""
+    receipt = build_receipt(station)
+    return {"receipt": receipt, **_analysis_payload(receipt)}
 
-        chain.append({
-            "module": "water_quality",
-            "name": "水质监测",
-            "record_id": wr.get("id"),
-            "status": wr.get("status"),
-            "data": {k: wr.get(k) for k in ["水温读数", "盐度读数", "溶解氧", "pH值", "浊度"]},
-            "issues": issues,
-        })
 
-    # 3. 营养盐超标分析
-    for nr in station_nutrient:
-        nitrate = _safe_float(nr.get("硝酸盐浓度"))
-        phosphate = _safe_float(nr.get("磷酸盐浓度"))
-        ammonia = _safe_float(nr.get("氨氮浓度"))
-        silicate = _safe_float(nr.get("硅酸盐浓度"))
-        nutrient_issues = []
-        if nitrate > 0.5:
-            nutrient_issues.append(f"硝酸盐{nitrate}mg/L超过0.5mg/L富营养化阈值")
-            alerts.append(f"营养盐超标(硝酸盐={nitrate})")
-        if phosphate > 0.03:
-            nutrient_issues.append(f"磷酸盐{phosphate}mg/L超过0.03mg/L阈值")
-            alerts.append(f"营养盐超标(磷酸盐={phosphate})")
-        if ammonia > 0.1:
-            nutrient_issues.append(f"氨氮{ammonia}mg/L超过0.1mg/L阈值")
+@router.get("/receipts/{receipt_id}")
+def receipt_detail(receipt_id: str) -> dict[str, Any]:
+    receipt = get_receipt(receipt_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"站点分析回执 {receipt_id} 不存在")
+    return receipt
 
-        chain.append({
-            "module": "nutrient_monitor",
-            "name": "营养盐监测",
-            "record_id": nr.get("id"),
-            "status": nr.get("status"),
-            "data": {k: nr.get(k) for k in ["硝酸盐浓度", "磷酸盐浓度", "硅酸盐浓度", "氨氮浓度", "采样深度"]},
-            "issues": nutrient_issues,
-            "eutrophication_risk": "高" if (nitrate > 0.5 or phosphate > 0.03) else "低",
-        })
 
-    # 4. 赤潮预警关联（按海域模糊匹配）
-    # 从站点名生成可能的区域关键词
-    area_keywords = {station}
-    for suffix in ("监测站", "站", "观测站", "测量站"):
-        if station.endswith(suffix):
-            area_keywords.add(station[:-len(suffix)])
-            break
-    # 同时按海域关键字（如黄海、东海）尝试匹配站名中含有的海域名
-    for sea in ("黄海", "东海", "南海", "渤海", "北部湾"):
-        if sea in station:
-            area_keywords.add(sea)
-
-    station_red_tide = []
-    for rt in red_tide_rows:
-        area = str(rt.get("发生海域", ""))
-        if any(kw in area for kw in area_keywords) or station in area:
-            station_red_tide.append(rt)
-
-    for rt in station_red_tide:
-        chain.append({
-            "module": "red_tide_alert",
-            "name": "赤潮预警",
-            "record_id": rt.get("id"),
-            "status": rt.get("status"),
-            "data": {k: rt.get(k) for k in ["发生海域", "优势藻种", "藻密度", "影响面积", "持续天数"]},
-            "active": rt.get("status") in ("持续中", "已上报"),
-        })
-        if rt.get("status") in ("持续中", "已上报"):
-            alerts.append(f"赤潮预警({rt.get('优势藻种')},{rt.get('发生海域')})")
-
-    # 5. 生物多样性评估
-    station_bio = []
-    for br in bio_rows:
-        area = str(br.get("评估区域", ""))
-        if any(kw in area for kw in area_keywords) or station in area:
-            station_bio.append(br)
-
-    for br in station_bio:
-        shannon = _safe_float(br.get("Shannon指数"))
-        simpson = _safe_float(br.get("Simpson指数"))
-        bio_issues = []
-        if shannon < 2.0:
-            bio_issues.append(f"Shannon指数{shannon}<2.0，生物多样性偏低")
-            alerts.append(f"生物多样性偏低(Shannon={shannon})")
-        if simpson > 0.3:
-            bio_issues.append(f"Simpson指数{simpson}>0.3，优势种过于集中")
-
-        chain.append({
-            "module": "biodiversity_index",
-            "name": "生物多样性评估",
-            "record_id": br.get("id"),
-            "status": br.get("status"),
-            "data": {k: br.get(k) for k in ["Shannon指数", "Simpson指数", "物种丰富度", "均匀度指数"]},
-            "issues": bio_issues,
-        })
-
-    # 6. 沉积物分析
-    for sr in station_sediment:
-        oc = _safe_float(sr.get("有机碳含量"))
-        sed_issues = []
-        if oc > 3.0:
-            sed_issues.append(f"有机碳含量{oc}%超过3.0%阈值")
-
-        chain.append({
-            "module": "sediment_analysis",
-            "name": "沉积物分析",
-            "record_id": sr.get("id"),
-            "status": sr.get("status"),
-            "data": {k: sr.get(k) for k in ["采样深度", "粒度组成", "有机碳含量", "重金属指标"]},
-            "issues": sed_issues,
-        })
-
-    # 7. 污染源排查
-    for pr in station_pollution:
-        chain.append({
-            "module": "pollution_source",
-            "name": "污染源排查",
-            "record_id": pr.get("id"),
-            "status": pr.get("status"),
-            "data": {k: pr.get(k) for k in ["污染类型", "疑似来源", "污染程度"]},
-            "issues": [f"{pr.get('污染类型')}污染({pr.get('污染程度')})"] if pr.get("污染程度") in ("严重", "中等") else [],
-        })
-
-    # 8. 评价报告
-    station_reports = []
-    for rep in report_rows:
-        area = str(rep.get("评价海域", ""))
-        if any(kw in area for kw in area_keywords) or station in area:
-            station_reports.append(rep)
-
-    for rep in station_reports:
-        chain.append({
-            "module": "assessment_report",
-            "name": "评价报告",
-            "record_id": rep.get("id"),
-            "status": rep.get("status"),
-            "data": {k: rep.get(k) for k in ["报告标题", "监测周期", "评价海域", "环境等级", "主要结论"]},
-        })
-
-    # 汇总
-    if len(alerts) >= 3:
-        summary_severity = "严重"
-    elif len(alerts) >= 1:
-        summary_severity = "关注"
-    elif any(c.get("eutrophication_risk") == "高" for c in chain):
-        summary_severity = "关注"
-
-    return {
-        "station": station,
-        "chain": chain,
-        "alerts": alerts,
-        "alert_count": len(alerts),
-        "summary_severity": summary_severity,
-        "total_modules_analyzed": len(set(c["module"] for c in chain)),
-    }
+@router.get("/station-records")
+def station_record_list(
+    station: str = Query(..., description="监测站点站号或站名"),
+    module: str | None = Query(default=None, description="只看某个模块"),
+) -> dict[str, Any]:
+    """按站号过滤跨模块记录；输入不明站名时返回空集与待核清单，不套用全部记录。"""
+    if module and module not in RECEIPT_DATA_FIELDS:
+        raise HTTPException(status_code=400, detail=f"模块 {module} 没有站点级湿化学记录")
+    return station_records(station, module)
 
 
 @router.get("/station-health")
-def station_health_summary(station: str = Query(...)) -> dict[str, Any]:
-    """站点健康度综合评估：汇总水质、营养盐、生物多样性等多维度指标。"""
-    water_rows = _all_rows("water_quality")
-    nutrient_rows = _all_rows("nutrient_monitor")
-    bio_rows = _all_rows("biodiversity_index")
-    red_tide_rows = _all_rows("red_tide_alert")
+def station_health_summary(station: str = Query(..., description="监测站点站号或站名")) -> dict[str, Any]:
+    """站点健康度：与站点分析共用同一份已核实站点范围。"""
+    return station_health(station)
 
-    station_water = [r for r in water_rows if station in str(r.get("监测站点", ""))]
-    station_nutrient = [r for r in nutrient_rows if station in str(r.get("监测站点", ""))]
-    station_bio = [r for r in bio_rows if station in str(r.get("评估区域", ""))]
 
-    # 如果找不到任何数据，返回满分（健康）
-    if not station_water and not station_nutrient and not station_bio:
-        scores = {"water_quality": 100, "nutrient": 100, "biodiversity": 100, "red_tide_risk": 0}
-        return {
-            "station": station,
-            "scores": scores,
-            "overall_health": 100.0,
-            "status": "健康",
-            "red_tide_active": False,
-        }
+def _normalize_codes(value: Any) -> list[str]:
+    """站号列表兼容 \`\`["BH-001", "BH-006"]\`\` 与 \`\`"BH-001、BH-006"\`\`。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return split_names(value)
+    return [str(item) for item in value]
 
-    scores = {
-        "water_quality": 100,
-        "nutrient": 100,
-        "biodiversity": 100,
-        "red_tide_risk": 0,
-    }
 
-    for wr in station_water:
-        ph = _safe_float(wr.get("pH值"))
-        do_val = _safe_float(wr.get("溶解氧"))
-        if ph < 6.5 or ph > 8.5:
-            scores["water_quality"] -= 20
-        if do_val < 4.0:
-            scores["water_quality"] -= 25
+def _validate_scope_codes(codes: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for code in codes:
+        station = station_by_code(code)
+        if station is None:
+            raise HTTPException(status_code=400, detail=f"未知站号：{code}")
+        if station["code"] not in cleaned:
+            cleaned.append(station["code"])
+    return cleaned
 
-    for nr in station_nutrient:
-        nitrate = _safe_float(nr.get("硝酸盐浓度"))
-        phosphate = _safe_float(nr.get("磷酸盐浓度"))
-        if nitrate > 0.5:
-            scores["nutrient"] -= 25
-        if phosphate > 0.03:
-            scores["nutrient"] -= 25
 
-    for br in station_bio:
-        shannon = _safe_float(br.get("Shannon指数"))
-        if shannon < 2.0:
-            scores["biodiversity"] -= 30
+@router.get("/red-tide/{event_id}")
+def red_tide_detail(
+    event_id: int,
+    receipt_id: str | None = Query(default=None, description="站点分析回执编号"),
+    report_id: str | None = Query(default=None, alias="report_id"),
+) -> dict[str, Any]:
+    """赤潮预警详情：用站点分析回执回查原事件与当时海域，并给出受理状态。"""
+    context = recheck_service.event_recheck_context(event_id, report_id=receipt_id or report_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail=f"赤潮事件 {event_id} 不存在")
+    return context
 
-    total_score = sum(scores.values()) / len(scores)
 
+def _recheck_payload(
+    *,
+    event_id: int,
+    report_id: str | None,
+    station: str | None,
+    actor: str | None,
+    jurisdiction: str | None,
+    note: str,
+) -> dict[str, Any]:
+    if not report_id:
+        raise HTTPException(status_code=400, detail="发起现场复查需要站点分析回执编号 report_id")
+    if not actor:
+        actor = "值班员"
+    try:
+        return recheck_service.create_recheck(
+            event_id=event_id,
+            report_id=report_id,
+            actor=actor,
+            station=station,
+            request_jurisdiction=jurisdiction,
+            note=note,
+        )
+    except RecheckConflict as error:
+        detail: dict[str, Any] = {"message": str(error)}
+        detail.update(error.payload)
+        raise HTTPException(status_code=409, detail=detail) from error
+
+
+@router.post("/red-tide/{event_id}/rechecks")
+def create_red_tide_recheck(
+    event_id: int,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    """从赤潮详情发起现场复查，按事件与辖区受理。"""
+    return _recheck_payload(
+        event_id=event_id,
+        report_id=payload.get("report_id") or payload.get("receipt_id"),
+        station=payload.get("station"),
+        actor=payload.get("actor"),
+        jurisdiction=payload.get("jurisdiction") or payload.get("request_jurisdiction"),
+        note=str(payload.get("note") or ""),
+    )
+
+
+@router.post("/rechecks")
+def create_recheck(payload: dict[str, Any] = Body(default_factory=dict)) -> dict[str, Any]:
+    event_id = payload.get("event_id")
+    if event_id is None:
+        raise HTTPException(status_code=400, detail="缺少赤潮事件 event_id")
+    try:
+        event_id = int(event_id)
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="赤潮事件 event_id 必须是整数") from error
+    return _recheck_payload(
+        event_id=event_id,
+        report_id=payload.get("report_id") or payload.get("receipt_id"),
+        station=payload.get("station"),
+        actor=payload.get("actor"),
+        jurisdiction=payload.get("jurisdiction") or payload.get("request_jurisdiction"),
+        note=str(payload.get("note") or ""),
+    )
+
+
+@router.get("/rechecks")
+def list_rechecks(
+    event_id: int | None = Query(default=None),
+    report_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+) -> dict[str, Any]:
+    records = recheck_service.list_rechecks(event_id=event_id, report_id=report_id, status=status)
+    active = [r for r in records if r.get("status") in recheck_service.ACTIVE_STATUSES]
     return {
-        "station": station,
-        "scores": scores,
-        "overall_health": round(total_score, 1),
-        "status": "健康" if total_score >= 80 else ("一般" if total_score >= 60 else "需要关注"),
-        "red_tide_active": any(
-            station in str(r.get("发生海域", "")) and r.get("status") in ("持续中", "已上报")
-            for r in red_tide_rows
-        ),
+        "items": records,
+        "total": len(records),
+        "active": active,
+        "active_count": len(active),
     }
+
+
+@router.get("/rechecks/{recheck_id}")
+def recheck_detail(recheck_id: str) -> dict[str, Any]:
+    record = recheck_service.get_recheck(recheck_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"现场复查申请 {recheck_id} 不存在")
+    return record
+
+
+@router.post("/rechecks/{recheck_id}/accept")
+def accept_recheck(
+    recheck_id: str,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    """在指定辖区试办理；同一事件只允许一个有效受理。"""
+    jurisdiction = payload.get("jurisdiction") or payload.get("辖区")
+    if not jurisdiction:
+        raise HTTPException(status_code=400, detail="缺少受理辖区 jurisdiction")
+    try:
+        return recheck_service.accept_recheck(
+            recheck_id,
+            jurisdiction=str(jurisdiction),
+            actor=str(payload.get("actor") or "值班员"),
+            note=str(payload.get("note") or ""),
+        )
+    except RecheckConflict as error:
+        detail: dict[str, Any] = {"message": str(error)}
+        detail.update(error.payload)
+        raise HTTPException(status_code=409, detail=detail) from error
+
+
+@router.post("/rechecks/{recheck_id}/handover")
+def handover_recheck(
+    recheck_id: str,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    """范围更正后交接已受理的原申请。"""
+    target = payload.get("to_jurisdiction") or payload.get("jurisdiction")
+    if not target:
+        raise HTTPException(status_code=400, detail="缺少交接目标辖区 to_jurisdiction")
+    try:
+        return recheck_service.handover_recheck(
+            recheck_id,
+            to_jurisdiction=str(target),
+            actor=str(payload.get("actor") or "值班员"),
+            note=str(payload.get("note") or ""),
+        )
+    except RecheckConflict as error:
+        detail: dict[str, Any] = {"message": str(error)}
+        detail.update(error.payload)
+        raise HTTPException(status_code=409, detail=detail) from error
+
+
+@router.post("/red-tide/{event_id}/scope-update")
+def update_red_tide_scope(
+    event_id: int,
+    payload: dict[str, Any] = Body(default_factory=dict),
+) -> dict[str, Any]:
+    """范围更正：更新事件覆盖站号并重新判定未受理申请。"""
+    coverage = payload.get("coverage_codes", payload.get("覆盖站号"))
+    add_codes = payload.get("add_codes") or []
+    remove_codes = payload.get("remove_codes")
+    if remove_codes is None and payload.get("remove_code"):
+        remove_codes = [payload["remove_code"]]
+    try:
+        coverage = _validate_scope_codes(_normalize_codes(coverage)) if coverage is not None else None
+        add_codes = _validate_scope_codes(_normalize_codes(add_codes))
+        remove_codes = _validate_scope_codes(_normalize_codes(remove_codes))
+    except HTTPException:
+        raise
+    except (TypeError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="站号列表格式不正确") from error
+    try:
+        return recheck_service.apply_scope_update(
+            event_id,
+            coverage_codes=coverage,
+            sea_area=payload.get("sea_area"),
+            jurisdiction=payload.get("jurisdiction") or payload.get("实际辖区"),
+            remove_codes=remove_codes,
+            add_codes=add_codes,
+            reason=str(payload.get("reason") or ""),
+            actor=str(payload.get("actor") or "值班员"),
+        )
+    except RecheckConflict as error:
+        detail: dict[str, Any] = {"message": str(error)}
+        detail.update(error.payload)
+        raise HTTPException(status_code=409, detail=detail) from error
+
+
+@router.get("/recheck-actions")
+def recheck_actions(event_id: int | None = Query(default=None)) -> dict[str, Any]:
+    """受理/改派/交接的处置轨迹，供值班员核对是否已经受理。"""
+    actions = recheck_service.recheck_actions()
+    if event_id is not None:
+        actions = [item for item in actions if int(item.get("event_id", -1)) == int(event_id)]
+    return {"items": actions, "total": len(actions)}
+
+
+@router.get("/station-name-check")
+def station_name_check(name: str = Query(...)) -> dict[str, Any]:
+    """站名归属核对：明确回执哪些名字能唯一解析，哪些简称多站共用待核。"""
+    return resolve_station(name)
 
 
 @router.get("/module-dependencies")
@@ -305,3 +330,12 @@ def module_dependencies() -> dict[str, Any]:
         {"source": "research_voyage", "target": "assessment_report", "relation": "航次数据→评价报告编制", "artifact": "调查海域"},
     ]
     return {"dependencies": dependencies, "chain_description": "海洋环境监测数据分析系统跨模块数据流"}
+
+
+# 兼容旧调用：某些调用方会把赤潮详情参数放在 /red-tide-alert/{id}。
+@router.get("/red-tide-alert/{event_id}")
+def red_tide_detail_alias(event_id: int, receipt_id: str | None = Query(default=None)) -> dict[str, Any]:
+    return red_tide_detail(event_id, receipt_id=receipt_id)
+
+
+__all__ = ["router"]

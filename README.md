@@ -33,6 +33,13 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ./run.sh
 ```
 
+运行测试需要额外装 `pytest` 和 `httpx`（不写入运行依赖）：
+
+```bash
+.venv/bin/pip install pytest httpx
+.venv/bin/python -m pytest -q
+```
+
 健康检查：`curl http://127.0.0.1:8000/api/health`
 
 ### 前端
@@ -68,6 +75,34 @@ npm run dev
 | 模型模拟 | `model_simulation` | 模拟记录 | 模拟主题、模型类型、输入参数 |
 | 评价报告 | `assessment_report` | 报告档案 | 报告标题、监测周期、评价海域 |
 | 协作单位 | `cooperation_unit` | 协作档案 | 单位名称、协作内容、协作周期 |
+
+## 站点归属与现场复查
+
+跨模块分析不再按站点名称做前缀匹配，改为按站号核实归属：
+
+- `/api/pipeline/analysis-chain?station=...` 返回 `receipt_id`（站点分析回执），
+  `attribution.observation_record_ids` 列出明确属于本站号的观测，
+  `attribution.sea_area_wide_red_tide_event_ids` / `event_coverage_red_tide_event_ids`
+  分别列出按全海域关联与按事件覆盖范围关联的赤潮事件。
+- 回执里的 `low_oxygen.count` 与 `low_oxygen.samples` 来自同一份已核实站点范围；
+  赤潮事件始终按所属海域/事件覆盖站号独立关联，不混入个体观测。
+- 站点登记支持 `辖区`、`曾用名`、`简称`、`上级站号` 等可选字段，赤潮记录支持
+  `覆盖站号`、`实际辖区`、`范围版本`；简称被多个站共用时进入 `pending_review` 待核，
+  不会静默归属任何一个站。
+- 列表接口对站点字段（`监测站点`、`调查站点`、`采样站点`、`观测站点`、`测量站点`、
+  `部署站点`）按站号/站名/曾用名精确过滤；输入不明站名返回空集，不套用全部记录。
+
+现场复查接口：
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/pipeline/red-tide/{event_id}?receipt_id=...` | 赤潮详情：用回执回查原事件与当时海域，并给出受理状态 |
+| `POST /api/pipeline/red-tide/{event_id}/rechecks` | 从详情发起现场复查（`report_id`、`station`、`jurisdiction`） |
+| `GET /api/pipeline/rechecks?event_id=...` | 查看申请与当前唯一有效受理 |
+| `POST /api/pipeline/rechecks/{id}/accept` | 按实际辖区受理（同一事件只允许一个有效受理） |
+| `POST /api/pipeline/rechecks/{id}/handover` | 范围更正后交接已受理的原申请 |
+| `POST /api/pipeline/red-tide/{event_id}/scope-update` | 范围更正，未受理的跨界申请自动转实际辖区 |
+| `GET /api/pipeline/recheck-actions?event_id=...` | 处置轨迹，确认是否受理或需转办 |
 
 ## 约定
 

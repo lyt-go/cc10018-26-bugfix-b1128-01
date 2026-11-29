@@ -3,13 +3,45 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.station_registry import STATION_FIELDS, resolve_station
 from app.store import store
+
+
+def _is_station_field(field: str) -> bool:
+    return field in STATION_FIELDS or field.endswith("站点") or field.endswith("站名")
+
+
+def _filter_station_rows(
+    rows: list[dict[str, Any]], field: str, expected: str
+) -> list[dict[str, Any]]:
+    """站点字段按归属过滤：站号/站名/曾用名唯一解析后比较站号，不做前缀匹配。
+
+    输入无法唯一确定站点时只保留字段值完全相同的记录；不会悄悄返回全部记录。
+    """
+    wanted = str(expected or "").strip()
+    if not wanted:
+        return rows
+    resolution = resolve_station(wanted)
+    if resolution["status"] == "resolved":
+        code = str((resolution["station"] or {}).get("code") or "").casefold()
+        kept: list[dict[str, Any]] = []
+        for row in rows:
+            value = str(row.get(field) or "").strip()
+            if not value:
+                continue
+            owner = resolve_station(value)
+            if owner["status"] == "resolved" and str((owner["station"] or {}).get("code") or "").casefold() == code:
+                kept.append(row)
+        return kept
+    key = wanted.casefold()
+    return [row for row in rows if str(row.get(field) or "").strip().casefold() == key]
 
 
 class BaseModuleService:
     MODULE = ""
     ENTITY = ""
     LIST_FIELDS: list[str] = []
+    OPTIONAL_FIELDS: list[str] = []
     REQUIRED_FIELDS: list[str] = []
     STATUS_ORDER: list[str] = []
     ACTION_RULES: dict[str, str] = {}
@@ -26,7 +58,11 @@ class BaseModuleService:
     ) -> tuple[list[dict[str, Any]], int]:
         rows = list(store.rows(self.MODULE))
         for field, expected in (filters or {}).items():
-            if field in self.LIST_FIELDS:
+            if field not in self.LIST_FIELDS:
+                continue
+            if _is_station_field(field):
+                rows = _filter_station_rows(rows, field, expected)
+            else:
                 rows = [
                     row for row in rows
                     if expected.casefold() in str(row.get(field, "")).casefold()
@@ -53,6 +89,9 @@ class BaseModuleService:
         rows = store.rows(self.MODULE)
         entry = {"id": max((int(row.get("id", 0)) for row in rows), default=0) + 1}
         entry.update({field: values.get(field) for field in self.LIST_FIELDS})
+        for field in self.OPTIONAL_FIELDS:
+            if field in values and str(values.get(field) or "").strip():
+                entry[field] = values.get(field)
         entry["status"] = self.STATUS_ORDER[0]
         entry["pending"] = True
         entry["abnormal"] = False
